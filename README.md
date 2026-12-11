@@ -15,6 +15,14 @@ pnpm dev
 
 Open http://localhost:3000. For production, run `pnpm build` then `pnpm start` on a Node host with FFmpeg, yt-dlp, writable temporary storage, and a request timeout of at least five minutes. This backend executes native tools and does not run on a static host or Cloudflare Workers. Optional server environment variables: `YT_DLP_PATH` and `FFMPEG_PATH` (the FFmpeg executable or its containing directory).
 
+## Vercel deployment
+
+Import the GitHub repository as a Next.js project. The committed `vercel.json` selects `pnpm vercel-build`, which installs a checksum-verified Linux yt-dlp executable and copies FFmpeg and FFprobe into `.tools/` on Vercel's build server. It runs each tool to verify the installation before building Next.js. `next.config.ts` explicitly includes those binaries in the media API functions, even though `.tools/` is not committed to Git. No executable paths need to be configured in Vercel.
+
+Vercel builds pin yt-dlp to `2026.10.26`; set the build environment variable `YT_DLP_VERSION` to another stable release or `latest` to update it. FFmpeg and FFprobe build dependencies are pinned in the lockfile. Binaries are installed during the build, never during a user's request. On other Node hosts, environment overrides retain precedence; otherwise local `.tools/` binaries are used before system tools.
+
+Use Vercel's Node.js runtime with Fluid compute. The download route allows up to 300 seconds and streams the prepared file. Conversion is still subject to function memory, temporary storage, and execution limits. Platforms can separately block requests from hosting-provider IP addresses; bundling the tools fixes missing executables but does not bypass platform access restrictions.
+
 ## Updating the downloader
 
 Run `pnpm setup:downloader` when platform extraction stops working. This installs the latest official stable yt-dlp release in the ignored `.tools/` directory, verifies its published SHA-256 checksum, and leaves system installations unchanged. Restart the app after updating. To install a specific release, use `pnpm setup:downloader 2026.10.26`.

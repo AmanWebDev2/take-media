@@ -81,14 +81,17 @@ export async function readMediaRequest(
   return body as Record<string, unknown>
 }
 
-function downloaderPath() {
-  if (process.env.YT_DLP_PATH) return process.env.YT_DLP_PATH
+function localTool(name: string) {
   const local = join(
     process.cwd(),
     ".tools",
-    process.platform === "win32" ? "yt-dlp.exe" : "yt-dlp"
+    process.platform === "win32" ? `${name}.exe` : name
   )
-  return existsSync(local) ? local : "yt-dlp"
+  return existsSync(local) ? local : undefined
+}
+
+function downloaderPath() {
+  return process.env.YT_DLP_PATH || localTool("yt-dlp") || "yt-dlp"
 }
 
 async function run(
@@ -258,6 +261,10 @@ export async function downloadMedia(
     throw new MediaError("Choose an audio bitrate of 128, 192, or 320 kbps.")
   }
   const deadline = Date.now() + 270_000
+  const ffmpegLocation = process.env.FFMPEG_PATH || localTool("ffmpeg")
+  const ffprobePath =
+    process.env.FFPROBE_PATH ||
+    (process.env.FFMPEG_PATH ? undefined : localTool("ffprobe"))
   const directory = await mkdtemp(join(tmpdir(), "take-media-"))
   try {
     const args = [
@@ -274,8 +281,7 @@ export async function downloadMedia(
       "--no-write-info-json",
       "--no-write-subs",
     ]
-    if (process.env.FFMPEG_PATH)
-      args.push("--ffmpeg-location", process.env.FFMPEG_PATH)
+    if (ffmpegLocation) args.push("--ffmpeg-location", ffmpegLocation)
     if (kind === "audio") {
       args.push(
         "--format",
@@ -332,8 +338,8 @@ export async function downloadMedia(
         await prepareCompatibleMp4(path, output, {
           signal,
           timeoutMs: Math.max(1, deadline - Date.now()),
-          ffmpegLocation: process.env.FFMPEG_PATH,
-          ffprobePath: process.env.FFPROBE_PATH,
+          ffmpegLocation,
+          ffprobePath,
         })
       } catch (error) {
         if (error instanceof VideoCompatibilityError) {
