@@ -52,7 +52,7 @@ const { stdout } = await execute(
   process.execPath,
   [
     join(root, "scripts/setup-downloader.mjs"),
-    process.env.YT_DLP_VERSION || "2026.10.26",
+    process.env.YT_DLP_VERSION || "2026.12.06",
   ],
   { timeout: 180_000 }
 )
