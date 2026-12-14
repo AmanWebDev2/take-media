@@ -16,6 +16,8 @@ import {
   X,
 } from "lucide-react"
 import { parseMediaUrl, PLATFORM_LABELS, type Platform } from "@/lib/media-url"
+import type { CaptionTrack } from "@/lib/youtube-captions"
+import { YouTubeScript } from "@/components/youtube-script"
 import { UrlInput } from "@/components/ruixen/url-input"
 
 type Media = {
@@ -27,6 +29,7 @@ type Media = {
   thumbnail: string | null
   qualities: number[]
   hasAudio: boolean
+  captions?: CaptionTrack[]
 }
 type Kind = "video" | "audio"
 type SavedFile = { href: string; name: string; kind: Kind }
@@ -42,8 +45,9 @@ export function Downloader() {
   const [media, setMedia] = useState<Media | null>(null)
   const [videoQuality, setVideoQuality] = useState("best")
   const [audioQuality, setAudioQuality] = useState("192")
-  const [phase, setPhase] = useState<"idle" | "preview" | "download">("idle")
-  const [downloadKind, setDownloadKind] = useState<Kind | null>(null)
+  const [phase, setPhase] = useState<"idle" | "preview" | "script" | Kind>(
+    "idle"
+  )
   const [error, setError] = useState("")
   const [notice, setNotice] = useState("")
   const [savedFile, setSavedFile] = useState<SavedFile | null>(null)
@@ -55,6 +59,7 @@ export function Downloader() {
   const resultHeading = useRef<HTMLHeadingElement>(null)
   const blobUrl = useRef<string | null>(null)
   const busy = phase !== "idle"
+  const downloading = phase === "video" || phase === "audio"
 
   useEffect(
     () => () => {
@@ -111,7 +116,6 @@ export function Downloader() {
     const abort = new AbortController()
     controller.current = abort
     setPhase("preview")
-    setDownloadKind(null)
     setMedia(null)
     setError("")
     setNotice("")
@@ -152,7 +156,6 @@ export function Downloader() {
     setNotice("")
     setMedia(null)
     setPhase("idle")
-    setDownloadKind(null)
     setVideoQuality("best")
     setAudioQuality("192")
     setThumbnailFailed(false)
@@ -193,32 +196,42 @@ export function Downloader() {
     )
   }
 
-  async function download(kind: Kind) {
+  async function prepare(
+    kind: Kind | "script",
+    language?: string
+  ): Promise<string | undefined> {
     if (!media || busy) return
     const abort = new AbortController()
     controller.current = abort
     setError("")
     setNotice("")
     clearFile()
-    setPhase("download")
-    setDownloadKind(kind)
+    setPhase(kind)
     try {
-      const response = await fetch("/api/download", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          url: media.url,
-          kind,
-          quality: videoQuality,
-          audioQuality,
-        }),
-        signal: abort.signal,
-      })
+      const isScript = kind === "script"
+      const response = await fetch(
+        isScript ? "/api/transcript" : "/api/download",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(
+            isScript
+              ? { url: media.url, language }
+              : { url: media.url, kind, quality: videoQuality, audioQuality }
+          ),
+          signal: abort.signal,
+        }
+      )
       if (!response.ok) {
         const data = await response.json()
         throw new Error(
           data.error || "We couldn’t prepare your file. Please try again."
         )
+      }
+      if (isScript) {
+        const { text } = await response.json()
+        if (abort.signal.aborted || controller.current !== abort) return
+        return text
       }
       const blob = await response.blob()
       if (abort.signal.aborted || controller.current !== abort) return
@@ -247,7 +260,6 @@ export function Downloader() {
     } finally {
       if (controller.current === abort) {
         setPhase("idle")
-        setDownloadKind(null)
         controller.current = null
       }
     }
@@ -256,7 +268,6 @@ export function Downloader() {
   function cancel() {
     stopRequest()
     setPhase("idle")
-    setDownloadKind(null)
     setNotice("Cancelled. Your link is still here when you’re ready.")
   }
 
@@ -267,14 +278,21 @@ export function Downloader() {
           <span className="status-dot" />
           {phase === "preview"
             ? "Reading your link"
-            : phase === "download"
-              ? "Preparing your file"
-              : media
-                ? "Ready to download"
-                : "Ready when you are"}
+            : phase === "script"
+              ? "Extracting your script"
+              : downloading
+                ? "Preparing your file"
+                : media
+                  ? "Ready to download"
+                  : "Ready when you are"}
         </span>
         <span className="tool-file-types">
           MP4 <span>/</span> MP3
+          {(!media || !!media.captions?.length) && (
+            <>
+              <span>/</span> TXT
+            </>
+          )}
         </span>
       </div>
       <form
@@ -432,11 +450,11 @@ export function Downloader() {
             <button
               className="primary-button"
               type="button"
-              onClick={() => void download("video")}
+              onClick={() => void prepare("video")}
               disabled={busy}
             >
               <ArrowDown size={16} />
-              {downloadKind === "video" ? "Preparing…" : "Download video"}
+              {phase === "video" ? "Preparing…" : "Download video"}
             </button>
           </div>
           <div className="download-choice">
@@ -472,14 +490,14 @@ export function Downloader() {
             <button
               className="primary-button"
               type="button"
-              onClick={() => void download("audio")}
+              onClick={() => void prepare("audio")}
               disabled={busy || !media.hasAudio}
               aria-describedby={
                 !media.hasAudio ? "audio-unavailable" : undefined
               }
             >
               <ArrowDown size={16} />
-              {downloadKind === "audio" ? "Preparing…" : "Download audio"}
+              {phase === "audio" ? "Preparing…" : "Download audio"}
             </button>
           </div>
           {media.hasAudio ? (
@@ -492,6 +510,20 @@ export function Downloader() {
               The platform hasn’t provided an audio track for this video.
             </p>
           )}
+          {media.platform === "youtube" && (
+            <YouTubeScript
+              key={media.url}
+              title={media.title}
+              tracks={media.captions ?? []}
+              busy={busy}
+              extracting={phase === "script"}
+              onExtract={(language) => prepare("script", language)}
+              onLanguageChange={() => {
+                setError("")
+                setNotice("")
+              }}
+            />
+          )}
         </div>
       )}
 
@@ -503,9 +535,12 @@ export function Downloader() {
           </p>
         )}
         {notice && <p className="inline-note">{notice}</p>}
-        {phase === "download" && (
+        {phase === "script" && (
+          <p className="processing-note">Reading YouTube captions…</p>
+        )}
+        {downloading && (
           <p className="processing-note">
-            {downloadKind === "audio"
+            {phase === "audio"
               ? "Extracting your audio."
               : "Preparing your video."}{" "}
             This can take a few minutes.
@@ -539,7 +574,12 @@ export function Downloader() {
       </div>
       {busy && (
         <button type="button" className="cancel-button" onClick={cancel}>
-          Cancel {phase === "preview" ? "preview" : "download"}
+          Cancel{" "}
+          {phase === "preview"
+            ? "preview"
+            : phase === "script"
+              ? "extraction"
+              : "download"}
         </button>
       )}
       {!busy && !media && url.trim() && (error || notice) && (

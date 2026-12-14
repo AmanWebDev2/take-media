@@ -12,28 +12,9 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { promisify } from "node:util"
 import { test } from "node:test"
-import ts from "typescript"
+import { inspectMedia, downloadMedia } from "./media-server.mjs"
 
 const execute = promisify(execFile)
-let source = await readFile(
-  new URL("../lib/media-server.ts", import.meta.url),
-  "utf8"
-)
-for (const name of ["media-url", "downloader-error", "video-compatibility"]) {
-  source = source.replace(
-    JSON.stringify(`@/lib/${name}`),
-    JSON.stringify(new URL(`../lib/${name}.ts`, import.meta.url).href)
-  )
-}
-const compiled = ts.transpileModule(source, {
-  compilerOptions: {
-    module: ts.ModuleKind.ESNext,
-    target: ts.ScriptTarget.ES2022,
-  },
-}).outputText
-const { inspectMedia, downloadMedia } = await import(
-  `data:text/javascript;base64,${Buffer.from(compiled).toString("base64")}`
-)
 
 test("a packaged runtime previews and prepares MP4 without system media tools on PATH", async () => {
   const directory = await mkdtemp(join(tmpdir(), "take-bundled-tools-"))

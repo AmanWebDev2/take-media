@@ -1,30 +1,10 @@
 import assert from "node:assert/strict"
 import { before, after, test } from "node:test"
-import { mkdtemp, readFile, writeFile, rm } from "node:fs/promises"
+import { mkdtemp, writeFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import ts from "typescript"
+import { inspectMedia } from "./media-server.mjs"
 
-// Exercise the real process/metadata boundary with deterministic extractor output.
-let source = await readFile(
-  new URL("../lib/media-server.ts", import.meta.url),
-  "utf8"
-)
-for (const name of ["media-url", "downloader-error", "video-compatibility"]) {
-  source = source.replace(
-    JSON.stringify(`@/lib/${name}`),
-    JSON.stringify(new URL(`../lib/${name}.ts`, import.meta.url).href)
-  )
-}
-const compiled = ts.transpileModule(source, {
-  compilerOptions: {
-    module: ts.ModuleKind.ESNext,
-    target: ts.ScriptTarget.ES2022,
-  },
-}).outputText
-const { inspectMedia } = await import(
-  `data:text/javascript;base64,${Buffer.from(compiled).toString("base64")}`
-)
 const oldDownloader = process.env.YT_DLP_PATH
 const oldFixture = process.env.TAKE_X_PREVIEW_FIXTURE
 let directory

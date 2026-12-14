@@ -2,6 +2,8 @@
 
 Paste a public Instagram post/Reel, YouTube video/Short, or X (Twitter) video-post URL into the single link field. The app automatically loads a preview, reveals both video and audio quality options, and scrolls them into view. Links typed manually are checked after a short pause; Enter retries immediately. Audio extraction includes speech and background sound; it does not isolate music or vocals.
 
+For a YouTube video or Short, choose a caption language and click **Extract script**. Read the transcript, copy it, or download a UTF-8 `.txt` file without timestamps. The tool uses creator captions or YouTube’s auto-generated captions and prefers creator captions in the same language. It needs an accessible caption track and does not transcribe audio. The 30-minute video limit also applies to scripts.
+
 ## Development
 
 Requires Node.js 22.18+ and pnpm, plus FFmpeg on the server’s PATH. Install the current project-local downloader with the setup command. On macOS:
@@ -35,7 +37,8 @@ The API distinguishes platform rate limits, login requirements, verification req
 
 ## API
 
-- `POST /api/media` with JSON `{ "url": "https://..." }` validates the URL and returns the title, creator, thumbnail, duration, audio availability, and quality choices.
+- `POST /api/media` with JSON `{ "url": "https://..." }` validates the URL and returns the title, creator, thumbnail, duration, audio availability, and quality choices. For YouTube it also returns `captions`, a list of tracks with `language`, `name`, and `automatic` fields.
+- `POST /api/transcript` with JSON `{ "url": "https://youtu.be/...", "language": "en" }` returns `{ "text": "..." }` from YouTube captions. Use a language code from the preview or omit it for yt-dlp’s default selection. The server downloads only the caption track, limits it to 4 MiB, and removes the temporary file after processing. Missing or empty captions return HTTP 422 with code `CAPTIONS_UNAVAILABLE`.
 - `POST /api/download` with JSON `{ "url": "https://...", "kind": "video", "quality": "720" }` returns an MP4 attachment. Use `"kind": "audio"` and `"audioQuality": "128"`, `"192"`, or `"320"` for an MP3 at that output bitrate (default: 192 kbps). Quality accepts `"best"`, `"1080"`, `"720"`, or `"480"` and is a maximum resolution, subject to source availability.
 - Failures return JSON `{ "error": "Human-readable message" }` with an appropriate HTTP status.
 

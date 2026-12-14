@@ -23,7 +23,7 @@ export function WordmarkFooter({
       </div>
       <div className="footer-bottom">
         <span>Made for your creative flow.</span>
-        <span>Instagram, YouTube & X. Video & audio.</span>
+        <span>Video, audio & YouTube scripts.</span>
       </div>
     </footer>
   )

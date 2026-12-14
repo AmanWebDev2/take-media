@@ -6,11 +6,11 @@ product
 
 ## Users
 
-Everyday users and content creators moving between Instagram, YouTube, or X and their next creative project. They want to paste a share link and save its video or soundtrack with little effort.
+Everyday users and content creators moving between Instagram, YouTube, or X and their next creative project. They want to paste a share link and save its video, soundtrack, or YouTube script with little effort.
 
 ## Product Purpose
 
-Provide a single field labeled “Paste link here.” Detect a supported public Instagram post/Reel, YouTube video/Short, or X video post automatically, reveal video and audio quality controls below, and scroll them into view. Keep the task straightforward on phones and desktops.
+Provide a single field labeled “Paste link here.” Detect a supported public Instagram post/Reel, YouTube video/Short, or X video post automatically, reveal video and audio quality controls below, and scroll them into view. For captioned YouTube videos, let users choose a language, read the script, copy it, or save it as text. Keep the task straightforward on phones and desktops.
 
 ## Brand Personality
 

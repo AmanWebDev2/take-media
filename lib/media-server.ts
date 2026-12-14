@@ -1,11 +1,17 @@
 import { execFile } from "node:child_process"
 import { existsSync } from "node:fs"
 import { promisify } from "node:util"
-import { mkdtemp, readdir, rm, stat } from "node:fs/promises"
+import { mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { basename, extname, join } from "node:path"
 import { MediaError, parseMediaUrl, type Platform } from "@/lib/media-url"
 import { classifyDownloaderError } from "@/lib/downloader-error"
+import {
+  captionText,
+  captionTracks,
+  isCaptionLanguage,
+  type YouTubeCaptions,
+} from "@/lib/youtube-captions"
 import {
   prepareCompatibleMp4,
   VideoCompatibilityError,
@@ -14,6 +20,8 @@ import {
 const execute = promisify(execFile)
 export const MAX_BYTES = 250 * 1024 * 1024
 const MAX_SECONDS = 30 * 60
+const MAX_CAPTION_BYTES = 4 * 1024 * 1024
+const videoFilter = `!is_live & duration <=? ${MAX_SECONDS}`
 const globalState = globalThis as typeof globalThis & { mediaActive?: number }
 
 const baseArgs = [
@@ -37,9 +45,43 @@ const baseArgs = [
   "--no-cookies-from-browser",
 ]
 
+const captionArgs = [
+  "--write-subs",
+  "--write-auto-subs",
+  "--extractor-args",
+  "youtube:skip=translated_subs",
+  "--sub-format",
+  "json3",
+]
+
+// A full YouTube dump repeats signed URLs for every combination of source
+// language, translation and format. Simulate selection of just one JSON3
+// format per language, without fetching captions until the user asks.
+const youtubePreviewArgs = [
+  "--simulate",
+  ...captionArgs,
+  "--sub-langs",
+  "all,-live_chat",
+  "--print",
+  "%(.{id,title,uploader,channel,duration,thumbnail,is_live,_type,formats,language,subtitles,requested_subtitles})j",
+]
+
 export function assertSameOrigin(request: Request) {
   const origin = request.headers.get("origin")
-  if (origin && origin !== new URL(request.url).origin) {
+  if (!origin) return
+  const target = new URL(request.url)
+  // Next normalizes loopback IPs to localhost. Restore the browser's exact
+  // hostname only when the Host header also matches the request port.
+  if (target.hostname === "localhost") {
+    const host = request.headers.get("host")
+    for (const ip of ["127.0.0.1", "[::1]"]) {
+      if (host === target.host.replace("localhost", ip)) {
+        target.hostname = ip
+        break
+      }
+    }
+  }
+  if (origin !== target.origin) {
     throw new MediaError("Please download from this site’s own page.", 403)
   }
 }
@@ -129,6 +171,12 @@ async function run(
       )
     if (failure.name === "AbortError")
       throw new MediaError("Request cancelled.", 499)
+    if (failure.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")
+      throw new MediaError(
+        "The downloader returned more data than the server can process for this video.",
+        502,
+        "DOWNLOADER_OUTPUT_TOO_LARGE"
+      )
     if (failure.killed)
       throw new MediaError(
         "This video took too long to process. Try a shorter video.",
@@ -146,7 +194,7 @@ async function run(
   }
 }
 
-type RawMedia = {
+type RawMedia = YouTubeCaptions & {
   id?: string
   title?: string
   uploader?: string
@@ -167,8 +215,10 @@ type RawMedia = {
 
 export async function inspectMedia(input: unknown, signal?: AbortSignal) {
   const source = parseMediaUrl(input)
+  const previewArgs =
+    source.platform === "youtube" ? youtubePreviewArgs : ["--dump-single-json"]
   const output = await run(
-    ["--dump-single-json", "--skip-download", "--", source.url],
+    [...previewArgs, "--skip-download", "--", source.url],
     source.platform,
     signal
   )
@@ -239,6 +289,76 @@ export async function inspectMedia(input: unknown, signal?: AbortSignal) {
       heights.some((available) => available >= height)
     ),
     hasAudio: formats.some((f) => f.acodec !== "none"),
+    captions: source.platform === "youtube" ? captionTracks(media) : undefined,
+  }
+}
+
+export async function extractTranscript(
+  input: unknown,
+  language?: unknown,
+  signal?: AbortSignal
+) {
+  const source = parseMediaUrl(input)
+  if (source.platform !== "youtube") {
+    throw new MediaError("Script extraction requires a YouTube video or Short.")
+  }
+  if (language !== undefined && !isCaptionLanguage(language)) {
+    throw new MediaError("Choose a valid caption language.")
+  }
+  const directory = await mkdtemp(join(tmpdir(), "take-captions-"))
+  try {
+    await run(
+      [
+        "--skip-download",
+        "--match-filters",
+        videoFilter,
+        ...captionArgs,
+        ...(language ? ["--sub-langs", `^${language}$`] : []),
+        "--max-filesize",
+        String(MAX_CAPTION_BYTES),
+        "--output",
+        join(directory, "script.%(ext)s"),
+        "--",
+        source.url,
+      ],
+      source.platform,
+      signal
+    )
+    const file = (await readdir(directory)).find((name) =>
+      name.endsWith(".json3")
+    )
+    if (!file) {
+      throw new MediaError(
+        "YouTube didn’t provide captions for this selection. Try another language or video.",
+        422,
+        "CAPTIONS_UNAVAILABLE"
+      )
+    }
+    const path = join(directory, file)
+    if ((await stat(path)).size > MAX_CAPTION_BYTES) {
+      throw new MediaError("These captions are too large to process.", 413)
+    }
+    const json = await readFile(path, "utf8")
+    let text: string
+    try {
+      text = captionText(json)
+    } catch {
+      throw new MediaError(
+        "We couldn’t read the captions from YouTube. Please try again.",
+        502,
+        "INVALID_CAPTIONS"
+      )
+    }
+    if (!text) {
+      throw new MediaError(
+        "These captions contain no text. Try another language or video.",
+        422,
+        "CAPTIONS_UNAVAILABLE"
+      )
+    }
+    return { text }
+  } finally {
+    await rm(directory, { recursive: true, force: true })
   }
 }
 
@@ -273,7 +393,7 @@ export async function downloadMedia(
       "--max-filesize",
       String(MAX_BYTES),
       "--match-filters",
-      `!is_live & duration <=? ${MAX_SECONDS}`,
+      videoFilter,
       "--output",
       join(directory, "%(title).100B.%(ext)s"),
       "--restrict-filenames",

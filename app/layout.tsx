@@ -7,7 +7,7 @@ const geist = Geist({ subsets: ["latin"], variable: "--font-geist" })
 export const metadata: Metadata = {
   title: "take · A little tool for your next creation",
   description:
-    "Paste an Instagram, YouTube, or X link. Download the video or extract its audio as an MP3 with take, a simple tool for creators.",
+    "Download videos and MP3 audio from Instagram, YouTube, or X. Extract a script from YouTube captions and copy it or save it as a text file.",
   icons: { icon: "/icon.svg" },
 }
 

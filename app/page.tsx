@@ -24,6 +24,11 @@ const faqs = [
       "Yes. Choose 128, 192, or 320 kbps and download the full soundtrack as an MP3. This includes music, voices, and background sound. It doesn’t separate music from speech, and a higher output bitrate can’t improve the original recording.",
   },
   {
+    question: "How do I get the script from a YouTube video?",
+    answer:
+      "Paste a YouTube video or Short link, choose a caption language, and select Extract script. You can read, copy, or download the text as a TXT file. This uses the captions YouTube provides, including auto-generated captions that may contain errors. If no captions are available, we can’t extract a script.",
+  },
+  {
     question: "Will the video work on my device?",
     answer:
       "Videos are prepared as MP4 files with H.264 video and AAC audio when audio is available, for compatibility with QuickTime and common media players. Choose the original resolution or an available lower quality. Files are limited to 30 minutes and 250 MB.",
@@ -83,9 +88,8 @@ export default function Page() {
           }
           description={
             <>
-              Your favorite videos, or just their sound.
-              <br /> Paste an Instagram, YouTube, or X link. We’ll handle the
-              rest.
+              Save a video, grab the audio, or extract a YouTube script.
+              <br /> Paste an Instagram, YouTube, or X link to get started.
             </>
           }
         >
@@ -133,7 +137,7 @@ export default function Page() {
               <Check size={13} /> Files made for your device
             </span>
             <span>
-              <Check size={13} /> Video or audio
+              <Check size={13} /> YouTube scripts
             </span>
           </div>
         </StructuredHeroSection>
@@ -194,14 +198,16 @@ export default function Page() {
               <span className="step-number">02</span>
               <div>
                 <h3>Pick what comes with you.</h3>
-                <p>Your video and audio options appear automatically.</p>
+                <p>
+                  Choose video, audio, or a script for captioned YouTube videos.
+                </p>
               </div>
             </li>
             <li>
               <span className="step-number">03</span>
               <div>
                 <h3>Make your next move.</h3>
-                <p>Download your file and get back to your idea.</p>
+                <p>Download your file or copy the script to your clipboard.</p>
               </div>
             </li>
           </ol>
