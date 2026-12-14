@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { ArrowDown, Check, ChevronDown, Copy, FileText } from "lucide-react"
 import type { CaptionTrack } from "@/lib/youtube-captions"
 
@@ -18,11 +18,17 @@ export function YouTubeScript({
   onLanguageChange: () => void
 }) {
   const [language, setLanguage] = useState(tracks[0]?.language ?? "")
-  const [script, setScript] = useState("")
+  const [scripts, setScripts] = useState<Record<string, string>>({})
+  const script = scripts[language]
+  const downloadUrl = useMemo(
+    () =>
+      script && `data:text/plain;charset=utf-8,${encodeURIComponent(script)}`,
+    [script]
+  )
 
   async function extract() {
     const text = await onExtract(language)
-    if (text) setScript(text)
+    if (text) setScripts((current) => ({ ...current, [language]: text }))
   }
 
   return (
@@ -46,7 +52,6 @@ export function YouTubeScript({
                   disabled={busy}
                   onChange={(event) => {
                     setLanguage(event.target.value)
-                    setScript("")
                     onLanguageChange()
                   }}
                 >
@@ -63,7 +68,7 @@ export function YouTubeScript({
             {script ? (
               <a
                 className="primary-button"
-                href={`data:text/plain;charset=utf-8,${encodeURIComponent(script)}`}
+                href={downloadUrl}
                 download={`${title.replace(/[\\/:*?"<>|]/g, "-").slice(0, 80)}.${language}.txt`}
               >
                 <ArrowDown size={16} /> Download script
@@ -87,7 +92,9 @@ export function YouTubeScript({
           </p>
         )}
       </div>
-      {script && <ScriptResult text={script} language={language} />}
+      {script && (
+        <ScriptResult key={language} text={script} language={language} />
+      )}
     </div>
   )
 }

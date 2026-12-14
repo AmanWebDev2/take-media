@@ -18,11 +18,16 @@ import {
 } from "@/lib/video-compatibility"
 
 const execute = promisify(execFile)
-export const MAX_BYTES = 250 * 1024 * 1024
+const MAX_BYTES = 250 * 1024 * 1024
 const MAX_SECONDS = 30 * 60
 const MAX_CAPTION_BYTES = 4 * 1024 * 1024
+const PREVIEW_TTL_MS = 120_000
+const MAX_PREVIEWS = 32
 const videoFilter = `!is_live & duration <=? ${MAX_SECONDS}`
-const globalState = globalThis as typeof globalThis & { mediaActive?: number }
+const globalState = globalThis as typeof globalThis & {
+  mediaActive?: number
+  youtubePreviews?: Map<string, CachedPreview>
+}
 
 const baseArgs = [
   "--ignore-config",
@@ -48,11 +53,10 @@ const baseArgs = [
 const captionArgs = [
   "--write-subs",
   "--write-auto-subs",
-  "--extractor-args",
-  "youtube:skip=translated_subs",
   "--sub-format",
   "json3",
 ]
+const captionExtractor = "youtube:skip=translated_subs"
 
 // A full YouTube dump repeats signed URLs for every combination of source
 // language, translation and format. Simulate selection of just one JSON3
@@ -62,8 +66,10 @@ const youtubePreviewArgs = [
   ...captionArgs,
   "--sub-langs",
   "all,-live_chat",
+  "--output-na-placeholder",
+  "null",
   "--print",
-  "%(.{id,title,uploader,channel,duration,thumbnail,is_live,_type,formats,language,subtitles,requested_subtitles})j",
+  '{"video":%(.{id,title,uploader,channel,duration,thumbnail,is_live,_type,language,subtitles,requested_subtitles})j,"formats":%(formats.:.{height,width,ext,vcodec,acodec})j}',
 ]
 
 export function assertSameOrigin(request: Request) {
@@ -86,6 +92,31 @@ export function assertSameOrigin(request: Request) {
   }
 }
 
+async function readLimitedText(
+  body: ReadableStream<Uint8Array>,
+  limit: number,
+  message: string
+) {
+  const reader = body.getReader()
+  const chunks: Uint8Array[] = []
+  let length = 0
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      length += value.byteLength
+      if (length > limit) {
+        await reader.cancel()
+        throw new MediaError(message, 413)
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  return Buffer.concat(chunks, length).toString("utf8")
+}
+
 export async function readMediaRequest(
   request: Request
 ): Promise<Record<string, unknown>> {
@@ -94,26 +125,14 @@ export async function readMediaRequest(
     throw new MediaError("Send a video link as JSON.", 415)
   }
   if (!request.body) throw new MediaError("Paste a video link to continue.")
-  const reader = request.body.getReader()
-  const chunks: Uint8Array[] = []
-  let length = 0
-  try {
-    while (true) {
-      const { value, done } = await reader.read()
-      if (done) break
-      length += value.byteLength
-      if (length > 4096) {
-        await reader.cancel()
-        throw new MediaError("That link is too long.", 413)
-      }
-      chunks.push(value)
-    }
-  } finally {
-    reader.releaseLock()
-  }
+  const json = await readLimitedText(
+    request.body,
+    4096,
+    "That link is too long."
+  )
   let body: unknown
   try {
-    body = JSON.parse(Buffer.concat(chunks).toString("utf8"))
+    body = JSON.parse(json)
   } catch {
     throw new MediaError("Send a valid video link.")
   }
@@ -136,12 +155,7 @@ function downloaderPath() {
   return process.env.YT_DLP_PATH || localTool("yt-dlp") || "yt-dlp"
 }
 
-async function run(
-  args: string[],
-  platform: Platform,
-  signal?: AbortSignal,
-  timeout = 60_000
-) {
+async function withMediaSlot<T>(task: () => Promise<T>) {
   if ((globalState.mediaActive ?? 0) >= 2) {
     throw new MediaError(
       "Two links are already being processed. Please try again in a moment.",
@@ -150,12 +164,27 @@ async function run(
   }
   globalState.mediaActive = (globalState.mediaActive ?? 0) + 1
   try {
-    const result = await execute(downloaderPath(), [...baseArgs, ...args], {
-      timeout,
-      maxBuffer: 8 * 1024 * 1024,
-      signal,
-      encoding: "utf8",
-    })
+    return await task()
+  } finally {
+    globalState.mediaActive--
+  }
+}
+
+async function run(
+  args: string[],
+  platform: Platform,
+  signal?: AbortSignal,
+  timeout = 60_000
+) {
+  try {
+    const result = await withMediaSlot(() =>
+      execute(downloaderPath(), [...baseArgs, ...args], {
+        timeout,
+        maxBuffer: 8 * 1024 * 1024,
+        signal,
+        encoding: "utf8",
+      })
+    )
     return result.stdout
   } catch (error) {
     const failure = error as Error & {
@@ -189,8 +218,6 @@ async function run(
       code: reason.code,
     })
     throw new MediaError(reason.message, reason.status, reason.code)
-  } finally {
-    globalState.mediaActive = Math.max(0, (globalState.mediaActive ?? 1) - 1)
   }
 }
 
@@ -213,24 +240,111 @@ type RawMedia = YouTubeCaptions & {
   }[]
 }
 
-export async function inspectMedia(input: unknown, signal?: AbortSignal) {
-  const source = parseMediaUrl(input)
-  const previewArgs =
-    source.platform === "youtube" ? youtubePreviewArgs : ["--dump-single-json"]
+type Source = ReturnType<typeof parseMediaUrl>
+export type MediaPreview = ReturnType<typeof buildPreview>
+type CachedPreview = {
+  expires: number
+  preview: MediaPreview
+  captions: Map<string, string>
+}
+
+// The two Next routes can share a Node process. Only keep the small, validated
+// preview and its private caption endpoints. Never send signed URLs to clients.
+const previews: Map<string, CachedPreview> = (globalState.youtubePreviews ??=
+  new Map())
+
+function cachedPreview(url: string) {
+  const entry = previews.get(url)
+  if (entry && entry.expires > Date.now()) return entry
+  previews.delete(url)
+}
+
+async function readMetadata(
+  source: Source,
+  signal: AbortSignal | undefined,
+  deadline: number,
+  quick = false
+): Promise<RawMedia> {
+  const youtube = source.platform === "youtube"
+  const previewArgs = youtube
+    ? [
+        ...youtubePreviewArgs,
+        "--extractor-args",
+        quick ? `${captionExtractor};player_skip=js` : captionExtractor,
+        ...(quick ? ["--ignore-no-formats-error"] : []),
+      ]
+    : ["--dump-single-json"]
   const output = await run(
     [...previewArgs, "--skip-download", "--", source.url],
     source.platform,
-    signal
+    signal,
+    Math.max(1, deadline - Date.now())
   )
-  let media: RawMedia
   try {
-    media = JSON.parse(output)
+    const result = JSON.parse(output)
+    return youtube ? { ...result.video, formats: result.formats } : result
   } catch {
     throw new MediaError(
       "The platform returned an incomplete preview. Please try again.",
       502
     )
   }
+}
+
+function hasVideo(media: RawMedia) {
+  return media.formats?.some(
+    (f) =>
+      f.vcodec !== "none" &&
+      (f.vcodec ||
+        f.height ||
+        f.width ||
+        ["mp4", "webm", "mov"].includes(f.ext ?? ""))
+  )
+}
+
+export async function inspectMedia(input: unknown, signal?: AbortSignal) {
+  const source = parseMediaUrl(input)
+  const cached = cachedPreview(source.url)
+  if (cached) return cached.preview
+  // Preview only needs quality metadata. Resolve playback URLs if the lighter
+  // YouTube lookup cannot find a video stream. Downloads always resolve them.
+  const deadline = Date.now() + 60_000
+  const youtube = source.platform === "youtube"
+  let media = await readMetadata(source, signal, deadline, youtube)
+  if (
+    youtube &&
+    !hasVideo(media) &&
+    !media.is_live &&
+    media.id &&
+    (media.duration ?? 0) <= MAX_SECONDS
+  ) {
+    media = await readMetadata(source, signal, deadline)
+  }
+  const preview = buildPreview(source, media)
+  if (preview.captions) {
+    const captions = new Map<string, string>()
+    const videoId = new URL(source.url).searchParams.get("v")
+    for (const { language } of preview.captions) {
+      const url = media.requested_subtitles?.[language]?.url
+      if (
+        url?.startsWith("https://www.youtube.com/api/timedtext?") &&
+        new URL(url).searchParams.get("v") === videoId
+      ) {
+        captions.set(language, url)
+      }
+    }
+    if (previews.size >= MAX_PREVIEWS)
+      previews.delete(previews.keys().next().value!)
+    previews.set(source.url, {
+      preview,
+      captions,
+      expires: Date.now() + PREVIEW_TTL_MS,
+    })
+  }
+  return preview
+}
+
+function buildPreview(source: Source, media: RawMedia) {
   // Twitter returns a playlist envelope for multi-video posts even with
   // --no-playlist. --playlist-items 1 selects the same first video for preview
   // and download; explicit /video/N links already return a single item.
@@ -253,25 +367,13 @@ export async function inspectMedia(input: unknown, signal?: AbortSignal) {
       "This post has multiple items. Please use a link to a single video.",
       422
     )
-  const formats = media.formats ?? []
-  if (
-    !formats.some(
-      (f) =>
-        f.vcodec !== "none" &&
-        (f.vcodec ||
-          f.height ||
-          f.width ||
-          ["mp4", "webm", "mov"].includes(f.ext ?? ""))
-    )
-  )
+  if (!hasVideo(media))
     throw new MediaError("This post doesn’t contain a downloadable video.", 422)
-  const heights = [
-    ...new Set(
-      formats
-        .filter((f) => f.vcodec !== "none" && f.height)
-        .map((f) => f.height!)
-    ),
-  ]
+  const formats = media.formats ?? []
+  const maxHeight = formats.reduce(
+    (max, f) => (f.vcodec === "none" ? max : Math.max(max, f.height ?? 0)),
+    0
+  )
   const thumbnail =
     media.thumbnail &&
     /^https:\/\/(?:(?:[\w-]+\.)*(?:ytimg\.com|cdninstagram\.com|fbcdn\.net)|pbs\.twimg\.com)\//.test(
@@ -285,12 +387,33 @@ export async function inspectMedia(input: unknown, signal?: AbortSignal) {
     creator: (media.uploader || media.channel || "Creator").slice(0, 150),
     duration: media.duration ?? null,
     thumbnail,
-    qualities: [1080, 720, 480].filter((height) =>
-      heights.some((available) => available >= height)
-    ),
+    qualities: [1080, 720, 480].filter((height) => height <= maxHeight),
     hasAudio: formats.some((f) => f.acodec !== "none"),
     captions: source.platform === "youtube" ? captionTracks(media) : undefined,
   }
+}
+
+async function fetchCaptions(url: string, signal?: AbortSignal) {
+  const timeout = AbortSignal.timeout(4000)
+  const response = await fetch(url, {
+    cache: "no-store",
+    redirect: "error",
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+  })
+  if (!response.ok || !response.body) {
+    await response.body?.cancel()
+    if (response.status === 429) {
+      const reason = classifyDownloaderError("HTTP 429", "youtube")
+      throw new MediaError(reason.message, reason.status, reason.code)
+    }
+    return
+  }
+  const json = await readLimitedText(
+    response.body,
+    MAX_CAPTION_BYTES,
+    "These captions are too large to process."
+  )
+  return captionText(json)
 }
 
 export async function extractTranscript(
@@ -305,6 +428,20 @@ export async function extractTranscript(
   if (language !== undefined && !isCaptionLanguage(language)) {
     throw new MediaError("Choose a valid caption language.")
   }
+  const deadline = Date.now() + 60_000
+  const preview = cachedPreview(source.url)
+  const endpoint = language && preview?.captions.get(language)
+  if (preview && endpoint) {
+    try {
+      const text = await withMediaSlot(() => fetchCaptions(endpoint, signal))
+      if (text) return { text }
+    } catch (error) {
+      if (signal?.aborted) throw new MediaError("Request cancelled.", 499)
+      if (error instanceof MediaError) throw error
+    }
+    // Signed URLs can expire early. Refresh through yt-dlp on a miss or failure.
+    preview.captions.delete(language)
+  }
   const directory = await mkdtemp(join(tmpdir(), "take-captions-"))
   try {
     await run(
@@ -313,6 +450,8 @@ export async function extractTranscript(
         "--match-filters",
         videoFilter,
         ...captionArgs,
+        "--extractor-args",
+        captionExtractor,
         ...(language ? ["--sub-langs", `^${language}$`] : []),
         "--max-filesize",
         String(MAX_CAPTION_BYTES),
@@ -322,7 +461,8 @@ export async function extractTranscript(
         source.url,
       ],
       source.platform,
-      signal
+      signal,
+      Math.max(1, deadline - Date.now())
     )
     const file = (await readdir(directory)).find((name) =>
       name.endsWith(".json3")
@@ -447,20 +587,15 @@ export async function downloadMedia(
       // A title can itself be “compatible”; always choose a distinct output path.
       const output =
         prepared === path ? join(directory, "prepared.mp4") : prepared
-      if ((globalState.mediaActive ?? 0) >= 2) {
-        throw new MediaError(
-          "Two links are already being processed. Please try again in a moment.",
-          429
-        )
-      }
-      globalState.mediaActive = (globalState.mediaActive ?? 0) + 1
       try {
-        await prepareCompatibleMp4(path, output, {
-          signal,
-          timeoutMs: Math.max(1, deadline - Date.now()),
-          ffmpegLocation,
-          ffprobePath,
-        })
+        await withMediaSlot(() =>
+          prepareCompatibleMp4(path, output, {
+            signal,
+            timeoutMs: Math.max(1, deadline - Date.now()),
+            ffmpegLocation,
+            ffprobePath,
+          })
+        )
       } catch (error) {
         if (error instanceof VideoCompatibilityError) {
           if (error.code === "TOOLS_MISSING")
@@ -484,11 +619,6 @@ export async function downloadMedia(
           )
         }
         throw error
-      } finally {
-        globalState.mediaActive = Math.max(
-          0,
-          (globalState.mediaActive ?? 1) - 1
-        )
       }
       path = output
       name = `${basename(files[0], extname(files[0]))}.mp4`

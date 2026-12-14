@@ -4,6 +4,8 @@ Paste a public Instagram post/Reel, YouTube video/Short, or X (Twitter) video-po
 
 For a YouTube video or Short, choose a caption language and click **Extract script**. Read the transcript, copy it, or download a UTF-8 `.txt` file without timestamps. The tool uses creator captions or YouTube’s auto-generated captions and prefers creator captions in the same language. It needs an accessible caption track and does not transcribe audio. The 30-minute video limit also applies to scripts.
 
+The server reuses up to 32 recent YouTube previews per Node process for two minutes. When a preview is available, the server can fetch the selected caption track directly from YouTube. The signed link stays on the server. If it expires or the request reaches a different process, yt-dlp handles extraction. Switching back to a language you already extracted reuses the text in the current browser view.
+
 ## Development
 
 Requires Node.js 22.18+ and pnpm, plus FFmpeg on the server’s PATH. Install the current project-local downloader with the setup command. On macOS:

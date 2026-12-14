@@ -12,4 +12,3 @@ allowBuilds:
   ffmpeg-static: true
   sharp: true
   unrs-resolver: true
-  msw: false

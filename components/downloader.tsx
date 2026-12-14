@@ -15,23 +15,13 @@ import {
   RotateCcw,
   X,
 } from "lucide-react"
-import { parseMediaUrl, PLATFORM_LABELS, type Platform } from "@/lib/media-url"
-import type { CaptionTrack } from "@/lib/youtube-captions"
+import { parseMediaUrl, PLATFORM_LABELS } from "@/lib/media-url"
+import type { MediaPreview } from "@/lib/media-server"
 import { YouTubeScript } from "@/components/youtube-script"
 import { UrlInput } from "@/components/ruixen/url-input"
 
-type Media = {
-  url: string
-  platform: Platform
-  title: string
-  creator: string
-  duration: number | null
-  thumbnail: string | null
-  qualities: number[]
-  hasAudio: boolean
-  captions?: CaptionTrack[]
-}
 type Kind = "video" | "audio"
+type Action = "preview" | "script" | Kind
 type SavedFile = { href: string; name: string; kind: Kind }
 
 function durationLabel(seconds: number) {
@@ -42,12 +32,10 @@ function durationLabel(seconds: number) {
 
 export function Downloader() {
   const [url, setUrl] = useState("")
-  const [media, setMedia] = useState<Media | null>(null)
+  const [media, setMedia] = useState<MediaPreview | null>(null)
   const [videoQuality, setVideoQuality] = useState("best")
   const [audioQuality, setAudioQuality] = useState("192")
-  const [phase, setPhase] = useState<"idle" | "preview" | "script" | Kind>(
-    "idle"
-  )
+  const [phase, setPhase] = useState<"idle" | Action>("idle")
   const [error, setError] = useState("")
   const [notice, setNotice] = useState("")
   const [savedFile, setSavedFile] = useState<SavedFile | null>(null)
@@ -97,55 +85,14 @@ export function Downloader() {
     controller.current = null
   }
 
-  async function loadMedia(value: string, showValidation = true) {
-    if (debounce.current) clearTimeout(debounce.current)
-    debounce.current = null
-    let source
+  function loadMedia(value: string, showValidation = true) {
+    stopRequest()
     try {
-      source = parseMediaUrl(value)
+      const source = parseMediaUrl(value)
+      setMedia(null)
+      void request("preview", source.url)
     } catch (error) {
-      if (showValidation)
-        setError(
-          error instanceof Error
-            ? error.message
-            : "Paste a video link to continue."
-        )
-      return
-    }
-    controller.current?.abort()
-    const abort = new AbortController()
-    controller.current = abort
-    setPhase("preview")
-    setMedia(null)
-    setError("")
-    setNotice("")
-    clearFile()
-    try {
-      const response = await fetch("/api/media", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: source.url }),
-        signal: abort.signal,
-      })
-      const data = await response.json()
-      if (abort.signal.aborted || controller.current !== abort) return
-      if (!response.ok)
-        throw new Error(data.error || "We couldn’t read that link. Try again.")
-      setMedia(data)
-      setThumbnailFailed(false)
-    } catch (error) {
-      if (!abort.signal.aborted && controller.current === abort) {
-        setError(
-          error instanceof Error
-            ? error.message
-            : "Check your connection and try again."
-        )
-      }
-    } finally {
-      if (controller.current === abort) {
-        setPhase("idle")
-        controller.current = null
-      }
+      if (showValidation && error instanceof Error) setError(error.message)
     }
   }
 
@@ -160,27 +107,21 @@ export function Downloader() {
     setAudioQuality("192")
     setThumbnailFailed(false)
     clearFile()
-    if (value.trim()) {
-      debounce.current = setTimeout(
-        () => {
-          void loadMedia(value, pasted)
-        },
-        pasted ? 100 : 650
-      )
-    }
+    if (!value.trim()) return
+    if (pasted) loadMedia(value)
+    else debounce.current = setTimeout(() => loadMedia(value, false), 400)
   }
 
   async function pasteLink() {
     try {
       const value = await navigator.clipboard.readText()
       changeUrl(value.trim(), true)
-      input.current?.focus()
     } catch {
       setNotice(
         "Paste your link in the field using your device’s paste command."
       )
-      input.current?.focus()
     }
+    input.current?.focus()
   }
 
   function handlePaste(event: React.ClipboardEvent<HTMLInputElement>) {
@@ -196,11 +137,12 @@ export function Downloader() {
     )
   }
 
-  async function prepare(
-    kind: Kind | "script",
+  async function request(
+    kind: Action,
+    url: string,
     language?: string
   ): Promise<string | undefined> {
-    if (!media || busy) return
+    if (controller.current) return
     const abort = new AbortController()
     controller.current = abort
     setError("")
@@ -208,30 +150,30 @@ export function Downloader() {
     clearFile()
     setPhase(kind)
     try {
-      const isScript = kind === "script"
-      const response = await fetch(
-        isScript ? "/api/transcript" : "/api/download",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(
-            isScript
-              ? { url: media.url, language }
-              : { url: media.url, kind, quality: videoQuality, audioQuality }
-          ),
-          signal: abort.signal,
-        }
-      )
-      if (!response.ok) {
+      const download = kind === "audio" || kind === "video"
+      const route = download
+        ? "download"
+        : kind === "script"
+          ? "transcript"
+          : "media"
+      const response = await fetch(`/api/${route}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(
+          download
+            ? { url, kind, quality: videoQuality, audioQuality }
+            : { url, language }
+        ),
+        signal: abort.signal,
+      })
+      if (!download || !response.ok) {
         const data = await response.json()
-        throw new Error(
-          data.error || "We couldn’t prepare your file. Please try again."
-        )
-      }
-      if (isScript) {
-        const { text } = await response.json()
         if (abort.signal.aborted || controller.current !== abort) return
-        return text
+        if (!response.ok) throw new Error(data.error || "Please try again.")
+        if (kind === "script") return data.text
+        setMedia(data)
+        setThumbnailFailed(false)
+        return
       }
       const blob = await response.blob()
       if (abort.signal.aborted || controller.current !== abort) return
@@ -298,7 +240,7 @@ export function Downloader() {
       <form
         onSubmit={(event) => {
           event.preventDefault()
-          if (!busy) void loadMedia(url)
+          if (!busy) loadMedia(url)
         }}
         noValidate
       >
@@ -450,7 +392,7 @@ export function Downloader() {
             <button
               className="primary-button"
               type="button"
-              onClick={() => void prepare("video")}
+              onClick={() => void request("video", media.url)}
               disabled={busy}
             >
               <ArrowDown size={16} />
@@ -490,7 +432,7 @@ export function Downloader() {
             <button
               className="primary-button"
               type="button"
-              onClick={() => void prepare("audio")}
+              onClick={() => void request("audio", media.url)}
               disabled={busy || !media.hasAudio}
               aria-describedby={
                 !media.hasAudio ? "audio-unavailable" : undefined
@@ -517,7 +459,7 @@ export function Downloader() {
               tracks={media.captions ?? []}
               busy={busy}
               extracting={phase === "script"}
-              onExtract={(language) => prepare("script", language)}
+              onExtract={(language) => request("script", media.url, language)}
               onLanguageChange={() => {
                 setError("")
                 setNotice("")
@@ -586,7 +528,7 @@ export function Downloader() {
         <button
           type="button"
           className="start-again"
-          onClick={() => void loadMedia(url)}
+          onClick={() => loadMedia(url)}
         >
           <RotateCcw size={13} /> Try again
         </button>
